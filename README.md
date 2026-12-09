@@ -1,6 +1,6 @@
 # Nothing Phone (3a) Lite (galaxian / MT6878) - Mainline Linux
 
-Mainline Linux 6.18 + U-Boot + Alpine Linux 3.24 (Phosh) running from microSD (`/dev/mmcblk0p1`) without modifying Android userdata/system partitions.
+Mainline Linux 6.18 + U-Boot + Alpine Linux (Phosh) running from microSD (`/dev/mmcblk0p1`) without modifying Android userdata/system partitions.
 
 Big thanks to `tetris` devs and `mt6878-mainline` devs.
 
@@ -36,7 +36,7 @@ Default login (Alpine on microSD):
 sudo apt update
 sudo apt install -y gcc-aarch64-linux-gnu build-essential bc bison flex \
   libssl-dev libncurses-dev u-boot-tools device-tree-compiler \
-  lz4 cpio python3 git
+  lz4 cpio python3 git curl qemu-user-static
 ```
 
 ## 1. Clone Sources
@@ -68,15 +68,6 @@ make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
   Image mediatek/mt6878-nothing-galaxian-native.dtb modules
 ```
 
-To install built-in kernel modules into a staging folder:
-
-```bash
-KVER=$(cat include/config/kernel.release)
-mkdir -p ~/galaxian-linux/out/rootfs
-make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-  INSTALL_MOD_PATH=~/galaxian-linux/out/rootfs INSTALL_MOD_STRIP=1 modules_install
-```
-
 ## 4. Build Out-of-Tree Connectivity and Audio Modules
 
 Whenever the kernel version or config changes, rebuild the MediaTek vendor modules (`connadp`, `conninfra`, `connfem`, `wmtWifi`, `wlan_drv_gen4m_6878`, `bt_drv_6878`, `mt6685-*`, `mt6878-afe`, `mt6878-mt6369`, `snd-soc-tfa9873`) against the same kernel tree using `scripts/build_conn.sh` and `scripts/build_audio.sh`:
@@ -87,21 +78,44 @@ LINUX_DIR=~/galaxian-linux/linux DEVMODS_TOP=~/galaxian-linux/conn_build ./scrip
 LINUX_DIR=~/galaxian-linux/linux DEVMODS_TOP=~/galaxian-linux/conn_build ./scripts/build_audio.sh
 ```
 
-Copy the resulting `.ko` files to `~/galaxian-linux/out/rootfs/lib/modules/$KVER/extra/` and run `depmod -a $KVER` on the target rootfs (or pack a tarball and extract it to `/` on the microSD card).
+## 5. Build Alpine Linux Rootfs (microSD)
 
-## 5. Pack Boot Image (FIT + AVB)
+Format the first partition of your microSD card as `ext4`:
 
-1. Compress the kernel image:
+```bash
+sudo mkfs.ext4 -L alpine-galaxian /dev/sdX1
+```
+
+Build the Alpine rootfs (with OpenRC, `elogind`, `tinydm`, Phosh, PipeWire, user `alpine` / PIN `1234`):
+
+```bash
+cd ~/galaxian-linux/linux_device_nothing_Galaxian
+sudo ./scripts/build_alpine_rootfs.sh ~/galaxian-linux/out/rootfs
+```
+
+Install built-in and out-of-tree kernel modules into the rootfs:
+
+```bash
+cd ~/galaxian-linux/linux
+KVER=$(cat include/config/kernel.release)
+sudo make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+  INSTALL_MOD_PATH=~/galaxian-linux/out/rootfs INSTALL_MOD_STRIP=1 modules_install
+```
+
+Copy the out-of-tree `.ko` modules from step 4 into `~/galaxian-linux/out/rootfs/lib/modules/$KVER/extra/`, add the OpenRC hardware init scripts (`galaxian-usb` in `sysinit`, `galaxian-hw` in `boot`) plus device firmware (`/lib/firmware/` from stock `connsys_wifi.img`, `connsys_bt.img`, `WIFI_NVRAM`, `BT_ADDR`, and ALSA UCM2 `mt6878-mt6369`), then run `depmod -a $KVER` (in chroot or on first boot) and copy the rootfs onto `/dev/sdX1`.
+
+## 6. Pack Boot Image (FIT + AVB)
+
+1. The `ramdisk.img` init mounts `/dev/mmcblk0p1` and runs `switch_root` to `/sbin/init` (OpenRC) when `/etc/galaxian-openrc` exists on the microSD rootfs.
+2. Compress the kernel image:
 ```bash
 gzip -9 -c ~/galaxian-linux/linux/arch/arm64/boot/Image > Image.gz
 ```
-
-2. Build the FIT image (`fit.its` combining `Image.gz`, `mt6878-nothing-galaxian-native.dtb`, and `ramdisk.img`):
+3. Build the FIT image (`fit.its` combining `Image.gz`, `mt6878-nothing-galaxian-native.dtb`, and `ramdisk.img`):
 ```bash
 mkimage -f fit.its alpine.itb
 ```
-
-3. Combine the 2 MiB U-Boot base (`0x200000` bytes) with `alpine.itb`, pad to 4096 bytes, and sign with an AVB hash footer (`partition_size = 67108864`, `partition_name = boot`, `algorithm = NONE`):
+4. Combine the 2 MiB U-Boot base (`0x200000` bytes) with `alpine.itb`, pad to 4096 bytes, and sign with an AVB hash footer (`partition_size = 67108864`, `partition_name = boot`, `algorithm = NONE`):
 ```bash
 python3 avbtool.py add_hash_footer \
   --image boot.img \
@@ -110,7 +124,7 @@ python3 avbtool.py add_hash_footer \
   --algorithm NONE
 ```
 
-## 6. Flash to Device
+## 7. Flash to Device
 
 Only flash `boot_a` (`/dev/sdc36` from Linux on device, or via `fastboot`):
 
